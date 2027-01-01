@@ -18,7 +18,8 @@
 ## ארכיטקטורה מוצעת
 - Frontend: Next.js + React + TypeScript.
 - Backend: Node.js + TypeScript + Socket.IO עבור signaling וסנכרון מצב החדר.
-- Database: PostgreSQL עבור משתמשים, מסמכים, גרסאות, חדרים ומשתתפים.
+- Authentication: Hamikdash Auth ב-Cloudflare Workers + D1, כספק זהויות חיצוני יחיד. אין לממש login/password/OAuth מקומיים ב-Bar Mitzva.
+- Database: PostgreSQL עבור מיפוי משתמשים מקומי, מסמכים, גרסאות, חדרים, משתתפים ו-sessions מקומיים. אין לשמור סיסמאות של ספק הזהות.
 - Media: WebRTC P2P; שרת האפליקציה אינו מעביר מדיה כאשר P2P עובד.
 - NAT traversal: Coturn כשרת STUN/TURN; TURN משמש fallback בלבד.
 - Edge: Nginx או reverse proxy מנוהל עבור HTTPS/WSS וניתוב.
@@ -65,3 +66,19 @@ Docker Compose מומלץ כדי לקבע גרסאות ולהריץ סביבה �
 
 ## הנחות פתוחות לאימות
 בחירת ספק VPS ומיקום שרת קרוב לקהל הישראלי; מדיניות אימות משתמשים והזמנות; פורמט התוכן הסופי (HTML בטוח או JSON של בלוקים); בדיקות תאימות דפדפנים ו-fallback להצגת highlights.
+
+
+## אימות משתמשים — Hamikdash Auth
+ספק הזהויות של המוצר הוא [puzolabs/hamikdash-auth](https://github.com/puzolabs/hamikdash-auth), שרץ בנפרד על Cloudflare Workers ומשתמש ב-D1 שלו. Bar Mitzva אינו ניגש ישירות ל-D1 ואינו מנהל סיסמאות, OAuth או אימות משתמשים בעצמו.
+
+התחברות לאתר נפרד מתבצעת ב-Authorization Code + PKCE (S256):
+1. ה-Backend שלנו יוצר state ו-code_verifier אקראיים ושומר אותם זמנית בצד השרת.
+2. הדפדפן מופנה ל-`GET /api/auth/client/authorize` אצל Hamikdash Auth, עם redirect_uri מדויק, code_challenge ו-code_challenge_method=S256.
+3. Hamikdash Auth מטפל בהתחברות הקיימת ומחזיר את הדפדפן ל-callback המוגדר מראש עם code ו-state.
+4. ה-Backend מאמת state ומחליף את הקוד ב-`POST /api/auth/client/token` (server-to-server) עם code_verifier ו-redirect_uri.
+5. ה-Backend שומר את ה-Bearer token בצד השרת בלבד, מאמת משתמש דרך `GET /api/auth/client/me`, ומנפיק session cookie מקומי ל-Bar Mitzva.
+6. Logout מבטל את ה-token מול `POST /api/auth/client/signout` ומבטל גם את ה-session המקומי.
+
+ה-token של Hamikdash Auth הוא opaque token חתום ומגובה ב-session שניתן לביטול ב-D1; אין להתייחס אליו כ-JWT ואין לחשוף אותו ל-JavaScript בדפדפן. ה-token תקף עד 30 ימי חוסר פעילות ומתארך בשימוש. `/me` מוגבל ל-30 בקשות לדקה לכל token, לכן יש להשתמש ב-cache קצר בצד השרת ולשמור על יכולת רענון/ביטול.
+
+יש להוסיף את ה-callback המדויק של Bar Mitzva ל-`ALLOWED_REDIRECT_URIS` בהגדרות Cloudflare של Hamikdash Auth. הרשימה נבדקת בהתאמה מדויקת; HTTPS בלבד, ללא wildcard וללא custom scheme. אין לשתף cookies בין subdomains. פרטי המימוש והחוזה המלאים נמצאים ב-`docs/development-spec.md` ובמסמכי Hamikdash Auth.
