@@ -27,7 +27,7 @@ PostgreSQL שומר נתונים קבועים בלבד. Highlights נשמרים 
 השתמשו ב-UUID וב-timestamptz.
 
 ### users
-id UUID PK; email CITEXT UNIQUE NOT NULL; password_hash TEXT NULL; display_name TEXT NOT NULL; created_at/updated_at TIMESTAMPTZ; disabled_at TIMESTAMPTZ NULL.
+id UUID PK (מזהה פנימי של Bar Mitzva); auth_provider TEXT NOT NULL DEFAULT 'hamikdash'; auth_subject TEXT NOT NULL (ה-id שהוחזר מ-Hamikdash Auth); email CITEXT NULL; display_name TEXT NULL; created_at/updated_at TIMESTAMPTZ; disabled_at TIMESTAMPTZ NULL; UNIQUE(auth_provider, auth_subject). אין password_hash. אין להשתמש ב-email כמפתח זהות — המפתח החיצוני היציב הוא auth_subject.
 
 ### documents
 id UUID PK; title TEXT NOT NULL; status TEXT CHECK draft/published/archived; created_by UUID FK users; created_at; updated_at.
@@ -52,9 +52,11 @@ users(email); document_versions(document_id, version DESC); rooms(status, expire
 ~~~sql
 CREATE EXTENSION IF NOT EXISTS citext;
 CREATE TABLE users (
- id uuid PRIMARY KEY, email citext UNIQUE NOT NULL, password_hash text,
- display_name text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
- updated_at timestamptz NOT NULL DEFAULT now(), disabled_at timestamptz
+ id uuid PRIMARY KEY, auth_provider text NOT NULL DEFAULT 'hamikdash',
+ auth_subject text NOT NULL, email citext, display_name text,
+ created_at timestamptz NOT NULL DEFAULT now(),
+ updated_at timestamptz NOT NULL DEFAULT now(), disabled_at timestamptz,
+ UNIQUE(auth_provider, auth_subject)
 );
 CREATE TABLE documents (
  id uuid PRIMARY KEY, title text NOT NULL,
@@ -92,13 +94,36 @@ Base path: /api/v1. JSON בלבד. כל נתיב פרט ל-auth endpoints דור
 { "error": { "code": "ROOM_FULL", "message": "Room is full", "requestId": "..." } }
 ~~~
 
-### Authentication
-- POST /auth/register — email, password, displayName.
-- POST /auth/login — email, password.
-- POST /auth/logout — ביטול session.
-- GET /auth/me — המשתמש הנוכחי.
+### Authentication — Hamikdash Auth (Cloudflare)
+אין לממש endpoints של register/login/password/OAuth בתוך Bar Mitzva. כל אימות הזהות מתבצע מול [puzolabs/hamikdash-auth](https://github.com/puzolabs/hamikdash-auth). ה-Auth service הוא מערכת נפרדת ב-Cloudflare Workers + D1; אין גישה ישירה של האפליקציה ל-D1.
 
-Cookies: HttpOnly, Secure, SameSite=Lax/Strict; CSRF protection לפעולות משנות מצב אם משתמשים ב-cookie auth. סיסמאות Argon2id. Rate limit ל-login.
+**Flow לאתר חיצוני (Bar Mitzva): Authorization Code + PKCE S256**
+1. `GET /auth/login` אצלנו: השרת יוצר `state` קריפטוגרפי אקראי ו-`code_verifier` לפי RFC 7636. לשמור transaction בצד השרת עם TTL קצר (5–10 דקות), state hash, verifier מוצפן, redirect_uri והאם כבר נוצל. אפשר להוסיף cookie HttpOnly/Secure/SameSite=Lax עם מזהה transaction אקראי בלבד.
+2. להפנות את הדפדפן ל-`https://<HAMIKDASH_AUTH_DOMAIN>/api/auth/client/authorize` עם query params: `redirect_uri=<BAR_MITZVA_CALLBACK>`, `code_challenge=BASE64URL(SHA256(code_verifier))`, `code_challenge_method=S256`, `state=<random>`.
+3. Hamikdash Auth מבצע את ההתחברות בשיטות שכבר מוגדרות אצלו ומחזיר redirect ל-callback המדויק עם `code` ו-`state`.
+4. `GET /auth/callback` אצלנו: לוודא state מול ה-transaction, לוודא TTL ושימוש יחיד, ולתבוע/לסמן את ה-transaction כ-used באופן אטומי.
+5. השרת בלבד קורא ל-`POST https://<HAMIKDASH_AUTH_DOMAIN>/api/auth/client/token` עם JSON: `{ code, code_verifier, redirect_uri }`. אין לבצע את ההחלפה ב-browser JS: endpoint זה מיועד ל-server-to-server ואינו מחזיר CORS headers.
+6. תשובת הצלחה: `{ token, userId, expiresAt }`. לשמור את token באופן server-side בלבד (מוצפן במנוחה), למפות `userId` אל `users.auth_subject`, ולקרוא ל-`GET /api/auth/client/me` עם `Authorization: Bearer <token>` כדי לקבל `{ id, email }`.
+7. להנפיק session מקומי של Bar Mitzva: cookie אקראי, HttpOnly, Secure, SameSite=Lax, Path=/; ה-cookie מכיל רק מזהה session מקומי. השרת פותר אותו מול DB ומקבל את המשתמש. אין לשים את Hamikdash Bearer token ב-cookie או ב-localStorage.
+8. Logout: לקרוא ל-`POST /api/auth/client/signout` עם Bearer token, לבטל את ה-session המקומי ולנקות cookie. אם ספק הזהות לא זמין, עדיין יש לבטל מיד את ה-session המקומי ולבצע retry/cleanup לביטול החיצוני.
+
+**Endpoints קיימים אצל Hamikdash Auth**
+- `GET /api/auth/client/authorize`: query `redirect_uri`, `code_challenge`, `code_challenge_method=S256`, אופציונלי `state`. redirect_uri חייב להיות התאמה מדויקת ל-`ALLOWED_REDIRECT_URIS`.
+- `POST /api/auth/client/token`: `{ code, code_verifier, redirect_uri }`; מחזיר `{ token, userId, expiresAt }`. 400 invalid_grant, 429 rate limit, 500 server error. כל התשובות no-store.
+- `GET /api/auth/client/me`: Bearer token; מחזיר `{ id, email }`; 401 אם פג/בוטל/לא תקין; 429 אם חורגים מ-30 בקשות לדקה לכל token.
+- `POST /api/auth/client/signout`: Bearer token; מחזיר `{ ok: true }` ומבטל session. אינו מוגבל rate-limit.
+
+**כללי אבטחה ואינטגרציה**
+- `redirect_uri` חייב להיות HTTPS ובדיוק זהה לערך שנוסף ל-`ALLOWED_REDIRECT_URIS` ב-Cloudflare של Hamikdash Auth. ללא wildcard, prefix matching או custom schemes. יש להוסיף את ה-callback של Bar Mitzva בהגדרות auth לפני בדיקת flow.
+- `state` חובה באתר, גם אם endpoint מאפשר להשמיט אותו. דוחים callback ללא התאמה.
+- PKCE S256 חובה. ה-verifier נשמר בצד השרת בלבד; לא ב-query string ולא בלוגים.
+- החלפת code/token מתבצעת רק משרת לשרת. אין CORS workaround ואין קריאה ישירה מהדפדפן.
+- Bearer token הוא opaque signed token ולא JWT. לא לפענח אותו ולא לבנות עליו authorization מקומי.
+- לפי המימוש הנוכחי, sessions של לקוחות מתארכים לאחר שימוש ועד 30 ימי חוסר פעילות; יש לבדוק תוקף דרך /me. אין refresh token נפרד.
+- `/me` מוגבל ל-30 בקשות לדקה לכל token. יש cache קצר בצד השרת (מומלץ 30–60 שניות) כדי להימנע מחריגה, תוך הבנה שביטול חיצוני יתעדכן אצלנו לאחר פקיעת ה-cache.
+- אין לשתף את cookies של Hamikdash Auth בין דומיינים/subdomains. Bar Mitzva מנהל session מקומי משלו.
+- Socket.IO מאומת באמצעות ה-session המקומי בלבד. השרת קובע userId לפי session; לעולם לא לקבל userId מה-client.
+- אין password_hash, local password reset או local OAuth provider ב-Bar Mitzva. פרטי משתמש/זהות חיצוניים מגיעים רק מה-auth service.
 
 ### Documents
 - GET /documents — רשימת מסמכים מורשים.
@@ -368,3 +393,23 @@ Load/network:
 
 ## 15. החלטות לאישור לפני production
 ספק זהות (email/password או SSO); האם מארח יכול לסיים חדר עבור שני הצדדים (המלצה: כן); האם כל משתתף יכול למחוק סימון של השני (ברירת מחדל: לא); grace period ל-reconnect; מדיניות שמירת נתוני משתמשים וחדרים; ספק VPS ומגבלות תעבורה/UDP/TURN.
+
+
+## 16. הגדרות חיבור ל-Hamikdash Auth
+יש להגדיר ב-Bar Mitzva (server-side secrets/config):
+- `HAMIKDASH_AUTH_BASE_URL` — כתובת ה-auth domain הסופית (לא workers.dev אם כבר נקבע custom domain).
+- `HAMIKDASH_AUTH_REDIRECT_URI` — כתובת callback מדויקת ב-Bar Mitzva, למשל `https://<app-domain>/auth/callback`.
+- `LOCAL_SESSION_SECRET` — סוד נפרד ל-session המקומי של Bar Mitzva.
+- מפתח הצפנה נפרד לשמירת Bearer token של Hamikdash Auth במנוחה.
+
+ב-Cloudflare של Hamikdash Auth יש להוסיף את הערך המדויק של `HAMIKDASH_AUTH_REDIRECT_URI` ל-`ALLOWED_REDIRECT_URIS`. שינוי זה נעשה בריפוזיטורי/פריסת auth, לא בקוד Bar Mitzva. אין להעתיק secrets בין שתי המערכות.
+
+קישורי מימוש שנבדקו:
+- [Auth README](https://github.com/puzolabs/hamikdash-auth/blob/main/README.md)
+- [External client auth flow](https://github.com/puzolabs/hamikdash-auth/blob/main/notes/mobile-app-auth.md)
+- [Per-project configuration](https://github.com/puzolabs/hamikdash-auth/blob/main/notes/per-project-configuration.md)
+- [Current-user resolution](https://github.com/puzolabs/hamikdash-auth/blob/main/lib/current-user.js)
+- [Authorize endpoint](https://github.com/puzolabs/hamikdash-auth/blob/main/app/api/auth/client/authorize/route.js)
+- [Token endpoint](https://github.com/puzolabs/hamikdash-auth/blob/main/app/api/auth/client/token/route.js)
+- [Me endpoint](https://github.com/puzolabs/hamikdash-auth/blob/main/app/api/auth/client/me/route.js)
+- [Signout endpoint](https://github.com/puzolabs/hamikdash-auth/blob/main/app/api/auth/client/signout/route.js)
